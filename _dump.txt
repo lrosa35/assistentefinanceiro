@@ -1,0 +1,393 @@
+"""
+Bot de cobrança financeira pessoal via Telegram.
+
+Como configurar:
+- Instale dependências: pip install python-telegram-bot==20.7
+- Crie o arquivo config.json a partir de config.json.example e preencha:
+  {
+    "token": "SEU_TOKEN_DO_BOT",
+    "chat_id": 123456789,
+    "reminder_times": ["11:00", "20:00"]
+  }
+
+Como descobrir seu chat_id:
+- Rode este bot: python bot.py
+- No Telegram, envie /id para o seu bot; ele responde com seu chat_id
+  (ou envie qualquer mensagem e veja o log no console se habilitado).
+
+Execução para receber mensagens e comandos:
+- python bot.py
+
+Para apenas disparar lembretes agora (sem receber mensagens), use o scheduler.py
+com --now ou agende pelo Agendador de Tarefas do Windows.
+"""
+
+import asyncio
+import json
+import os
+from typing import Dict, Optional
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Bot
+from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, CallbackQueryHandler, ConversationHandler, filters
+
+import billing_logic as bl
+
+
+CONFIG_PATH = "config.json"
+
+
+def load_config(path: str = CONFIG_PATH) -> dict:
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"Arquivo {path} não encontrado. Copie config.json.example para {path} e preencha o token e chat_id."
+        )
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+# Mapeia chat_id -> último nome de conta lembrada (para interpretar respostas 1/2/3)
+last_prompt_account_by_chat: Dict[int, str] = {}
+# Estados de conversa da Agenda
+CHOOSING, ADD_NAME, ADD_DAY, DEL_NAME, DUE_NAME, DUE_DAY, RENAME_OLD, RENAME_NEW, PEND_NAME = range(9)
+
+
+def _build_reminder_text(a: bl.Account) -> str:
+    return f"{a.nome} - Dia {a.vencimento_dia}\\nJa pagou?"
+
+def _build_keyboard(a: bl.Account) -> InlineKeyboardMarkup:
+    # Usamos callback_data no formato "act|<nome>" (nome curto esperado)
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("1) Sim", callback_data=f"yes|{a.nome}"),
+            InlineKeyboardButton("2) Adiar 2 Dias", callback_data=f"snooze|{a.nome}"),
+            InlineKeyboardButton("3) Nao�o", callback_data=f"no|{a.nome}"),
+            InlineKeyboardButton("4) Cancelar Este Mes�s", callback_data=f"cancel|{a.nome}"),
+        ]
+    ])
+
+
+def _parse_account_from_prompt_text(text: str) -> Optional[str]:
+    if not text:
+        return None
+    first_line = text.splitlines()[0].strip()
+    # Remove " (NN)" no fim, se existir
+    if first_line.endswith(")") and " (" in first_line:
+        try:
+            base = first_line.rsplit(" (", 1)[0]
+            return base.strip()
+        except Exception:
+            return first_line
+    return first_line
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "Olá! Vou te lembrar das contas duas vezes por dia.\n"
+        "Comandos: \/id ou digite 'agenda' para abrir o menu."
+    )
+
+
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    await update.message.reply_text(f"Seu chat_id: {chat_id}")
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    text = (update.message.text or "").strip()
+    chat_id = update.effective_chat.id if update.effective_chat else None
+
+    # Respostas numéricas 1/2/3/4
+    if text in {"1", "2", "3", "4"}:
+        account_name: Optional[str] = None
+        # Se for resposta à própria mensagem, extrai do texto original
+        if update.message.reply_to_message and update.message.reply_to_message.text:
+            account_name = _parse_account_from_prompt_text(update.message.reply_to_message.text)
+        # Caso contrário, usa o último contexto do chat (melhor esforço)
+        if not account_name and chat_id is not None:
+            account_name = last_prompt_account_by_chat.get(chat_id)
+        if not account_name:
+            await update.message.reply_text(
+                "Não consegui identificar a conta. Responda usando 'paguei <nome>' ou 'adiar <nome> 2'."
+            )
+            return
+        reply = bl.apply_numeric_for_account(text, account_name)
+        await update.message.reply_text(reply)
+        return
+
+    # Menu Agenda interativo
+    if text.strip().lower() == "agenda":
+        await agenda_menu(update, context)
+        return
+
+    # Comandos de texto livres (paguei/adiar/status/reset mes)
+    reply = bl.apply_command_text(text)
+    if isinstance(reply, str) and ("comando" in reply.lower() and "reconhecido" in reply.lower()):
+        await agenda_menu(update, context)
+    else:
+        await update.message.reply_text(reply)
+
+
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.callback_query:
+        return
+    q = update.callback_query
+    data = q.data or ""
+    # Encaminha callbacks do menu (agenda_/mod_) para o handler da Agenda
+    if data.startswith("agenda_") or data.startswith("mod_"):
+        await on_agenda_choice(update, context)
+        return
+    # Formato esperado: "act|<nome>"
+    act = None
+    name = None
+    if "|" in data:
+        act, name = data.split("|", 1)
+    else:
+        act = data
+    if not name:
+        await q.answer()
+        await q.message.reply_text("Não consegui identificar a conta na ação.")
+        return
+    if act == "yes":
+        resp = bl.apply_numeric_for_account("1", name)
+    elif act == "snooze":
+        resp = bl.apply_numeric_for_account("2", name)
+    elif act == "no":
+        resp = bl.apply_numeric_for_account("3", name)
+    elif act == "cancel":
+        resp = bl.apply_numeric_for_account("4", name)
+    else:
+        resp = "Ação inválida."
+    await q.answer()
+    await q.message.reply_text(resp)
+
+
+async def send_reminder_for_account(bot: Bot, chat_id: int, a: bl.Account) -> None:
+    text = _build_reminder_text(a)
+    await bot.send_message(chat_id=chat_id, text=text, reply_markup=_build_keyboard(a))
+
+
+async def send_due_reminders_now_async() -> None:
+    cfg = load_config()
+    token = cfg.get("token")
+    chat_id = cfg.get("chat_id")
+    if not token or not chat_id:
+        raise RuntimeError("Preencha 'token' e 'chat_id' em config.json")
+    bot = Bot(token=token)
+    accounts = bl.get_accounts_to_remind()
+    # Registrar último contexto de conta lembrada em memória (melhor esforço)
+    for a in accounts:
+        await send_reminder_for_account(bot, chat_id, a)
+        try:
+            last_prompt_account_by_chat[int(chat_id)] = a.nome
+        except Exception:
+            pass
+
+
+def send_due_reminders_now() -> None:
+    asyncio.run(send_due_reminders_now_async())
+
+
+async def agenda_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["module"] = None
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("Fatura", callback_data="mod_faturas")],
+        [InlineKeyboardButton("Agenda", callback_data="mod_agenda")],
+        [InlineKeyboardButton("Fechar", callback_data="agenda_cancel")],
+    ])
+    if update.message:
+        await update.message.reply_text("Escolha uma Acao:", reply_markup=kb)
+    else:
+        await update.callback_query.message.reply_text("Escolha uma Acao:", reply_markup=kb)
+    return CHOOSING
+
+async def on_agenda_choice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    data = q.data
+    if data == "mod_faturas":
+        context.user_data["module"] = "faturas"
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Adicionar Conta", callback_data="agenda_add")],
+            [InlineKeyboardButton("Excluir Conta", callback_data="agenda_del")],
+            [InlineKeyboardButton("Alterar Vencimento", callback_data="agenda_due")],
+            [InlineKeyboardButton("Renomear Conta", callback_data="agenda_rename")],
+            [InlineKeyboardButton("Voltar p/ Pendente", callback_data="agenda_pending")],
+        ])
+        await q.message.reply_text("Faturas � Escolha uma Acao:", reply_markup=kb)
+        return CHOOSING
+    if data == "mod_agenda":
+        context.user_data["module"] = "agenda"
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("Adicionar Evento", callback_data="agenda_add")],
+            [InlineKeyboardButton("Excluir Evento", callback_data="agenda_del")],
+            [InlineKeyboardButton("Alterar Vencimento", callback_data="agenda_due")],
+            [InlineKeyboardButton("Renomear Evento", callback_data="agenda_rename")],
+            [InlineKeyboardButton("Voltar p/ Pendente", callback_data="agenda_pending")],
+        ])
+        await q.message.reply_text("Agenda � Escolha uma Acao:", reply_markup=kb)
+        return CHOOSING
+      if data == "agenda_status":
+          module = context.user_data.get("module") or "faturas"
+          path_in = "storage_agenda.json" if module == "agenda" else "storage.json"
+          text = bl.status_summary_pretty(bl.load_storage(path_in))
+          await q.message.reply_text(text)
+          return CHOOSING
+      if data == "agenda_excel":
+          module = context.user_data.get("module") or "faturas"
+          path_in = "storage_agenda.json" if module == "agenda" else "storage.json"
+          accounts = bl.load_storage(path_in)
+          import datetime as _dt
+          stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+          path = bl.generate_excel(accounts, output_path=f"relatorio_{module}_{stamp}.xlsx")
+          with open(path, "rb") as f:
+              await q.message.reply_document(document=f, filename=os.path.basename(path))
+          return CHOOSING
+    if data == "agenda_add":
+        context.user_data.clear()
+        label = "Evento" if context.user_data.get("module") == "agenda" else "Conta"
+        await q.message.reply_text(f"Informe o NOME da {label} a adicionar:")
+        return ADD_NAME
+    if data == "agenda_del":
+        label = "Evento" if context.user_data.get("module") == "agenda" else "Conta"
+        await q.message.reply_text(f"Informe o NOME da {label} a excluir:")
+        return DEL_NAME
+    if data == "agenda_due":
+        label = "Evento" if context.user_data.get("module") == "agenda" else "Conta"
+        await q.message.reply_text(f"Informe o NOME da {label} para alterar o vencimento:")
+        return DUE_NAME
+    if data == "agenda_rename":
+        label = "Evento" if context.user_data.get("module") == "agenda" else "Conta"
+        await q.message.reply_text(f"Informe o NOME ATUAL da {label}:")
+        return RENAME_OLD
+    if data == "agenda_pending":
+        label = "Evento" if context.user_data.get("module") == "agenda" else "Conta"
+        await q.message.reply_text(f"Informe o NOME da {label} para voltar ao status Pendente:")
+        return PEND_NAME
+    if data == "agenda_cancel":
+        await q.message.reply_text("Agenda fechada.")
+        return ConversationHandler.END
+    return CHOOSING
+
+
+async def on_add_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["new_name"] = update.message.text.strip()
+    await update.message.reply_text("Informe o DIA de vencimento (1..31):")
+    return ADD_DAY
+
+
+async def on_add_day(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        day = int(update.message.text.strip())
+    except ValueError:
+        await update.message.reply_text("Dia inválido. Digite um número de 1 a 31:")
+        return ADD_DAY
+    name = context.user_data.get("new_name", "")
+    accounts = bl.load_storage()
+    resp = bl.add_account(accounts, name, day)
+    await update.message.reply_text(resp)
+    return CHOOSING
+
+
+async def on_del_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    name = update.message.text.strip()
+    accounts = bl.load_storage()
+    resp = bl.delete_account(accounts, name)
+    await update.message.reply_text(resp)
+    return CHOOSING
+
+
+async def on_due_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["due_name"] = update.message.text.strip()
+    await update.message.reply_text("Informe o NOVO dia de vencimento (1..31):")
+    return DUE_DAY
+
+
+async def on_due_day(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        day = int(update.message.text.strip())
+    except ValueError:
+        await update.message.reply_text("Dia inválido. Digite um número de 1 a 31:")
+        return DUE_DAY
+    name = context.user_data.get("due_name", "")
+    accounts = bl.load_storage()
+    resp = bl.update_due_day(accounts, name, day)
+    await update.message.reply_text(resp)
+    return CHOOSING
+
+
+async def on_rename_old(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["old_name"] = update.message.text.strip()
+    await update.message.reply_text("Informe o NOVO nome da conta:")
+    return RENAME_NEW
+
+
+async def on_rename_new(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    old = context.user_data.get("old_name", "")
+    new = update.message.text.strip()
+    accounts = bl.load_storage()
+    resp = bl.rename_account(accounts, old, new)
+    await update.message.reply_text(resp)
+    return CHOOSING
+
+
+async def on_pending_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    name = update.message.text.strip()
+    accounts = bl.load_storage()
+    acc = bl.find_account_by_name(accounts, name)
+    if not acc:
+        await update.message.reply_text("Não encontrei essa conta.")
+        return CHOOSING
+    bl.set_pending(acc)
+    bl.save_storage(accounts)
+    await update.message.reply_text(f"🔄 {acc.nome} voltou para Pendente.")
+    return CHOOSING
+
+def main() -> None:
+    cfg = load_config()
+    token = cfg.get("token")
+    if not token:
+        raise RuntimeError("Preencha 'token' em config.json")
+
+    app = ApplicationBuilder().token(token).build()
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CommandHandler("agenda", agenda_menu))
+    # Conversa da agenda
+    app.add_handler(ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex(r"(?i)^agenda$"), agenda_menu)],
+        states={
+            CHOOSING: [CallbackQueryHandler(on_agenda_choice, pattern=r"^agenda_")],
+            ADD_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, on_add_name)],
+            ADD_DAY: [MessageHandler(filters.TEXT & ~filters.COMMAND, on_add_day)],
+            DEL_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, on_del_name)],
+            DUE_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, on_due_name)],
+            DUE_DAY: [MessageHandler(filters.TEXT & ~filters.COMMAND, on_due_day)],
+            RENAME_OLD: [MessageHandler(filters.TEXT & ~filters.COMMAND, on_rename_old)],
+            RENAME_NEW: [MessageHandler(filters.TEXT & ~filters.COMMAND, on_rename_new)],
+            PEND_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, on_pending_name)],
+        },
+        fallbacks=[CallbackQueryHandler(agenda_menu, pattern=r"^agenda_cancel$")],
+        allow_reentry=True,
+    ))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+
+    # Inicia polling para receber mensagens e comandos
+    app.run_polling(close_loop=False)
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+
+

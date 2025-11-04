@@ -1,0 +1,6 @@
+{
+  "token": "COLOQUE_SEU_TOKEN_AQUI",
+  "chat_id": 123456789,
+  "reminder_times": ["11:00", "20:00"]
+}
+

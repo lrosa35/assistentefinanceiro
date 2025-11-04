@@ -1,0 +1,200 @@
+"""
+Bot de cobrança financeira pessoal via Telegram.
+
+Como configurar:
+- Instale dependências: pip install python-telegram-bot==20.7
+- Crie o arquivo config.json a partir de config.json.example e preencha:
+  {
+    "token": "SEU_TOKEN_DO_BOT",
+    "chat_id": 123456789,
+    "reminder_times": ["11:00", "20:00"]
+  }
+
+Como descobrir seu chat_id:
+- Rode este bot: python bot.py
+- No Telegram, envie /id para o seu bot; ele responde com seu chat_id
+  (ou envie qualquer mensagem e veja o log no console se habilitado).
+
+Execução para receber mensagens e comandos:
+- python bot.py
+
+Para apenas disparar lembretes agora (sem receber mensagens), use o scheduler.py
+com --now ou agende pelo Agendador de Tarefas do Windows.
+"""
+
+import asyncio
+import json
+import os
+from typing import Dict, Optional
+
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Bot
+from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, CallbackQueryHandler, filters
+
+import billing_logic as bl
+
+
+CONFIG_PATH = "config.json"
+
+
+def load_config(path: str = CONFIG_PATH) -> dict:
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"Arquivo {path} não encontrado. Copie config.json.example para {path} e preencha o token e chat_id."
+        )
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+# Mapeia chat_id -> último nome de conta lembrada (para interpretar respostas 1/2/3)
+last_prompt_account_by_chat: Dict[int, str] = {}
+
+
+def _build_reminder_text(a: bl.Account) -> str:
+    return (
+        f"{a.nome} ({a.vencimento_dia})\n"
+        "Já pagou?\n\n"
+        "1) Sim\n"
+        "2) Adiar 2 dias\n"
+        "3) Não"
+    )
+
+
+def _build_keyboard(a: bl.Account) -> InlineKeyboardMarkup:
+    # Usamos callback_data no formato "act|<nome>" (nome curto esperado)
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("1) Sim", callback_data=f"yes|{a.nome}"),
+            InlineKeyboardButton("2) Adiar 2 dias", callback_data=f"snooze|{a.nome}"),
+            InlineKeyboardButton("3) Não", callback_data=f"no|{a.nome}"),
+        ]
+    ])
+
+
+def _parse_account_from_prompt_text(text: str) -> Optional[str]:
+    if not text:
+        return None
+    first_line = text.splitlines()[0].strip()
+    # Remove " (NN)" no fim, se existir
+    if first_line.endswith(")") and " (" in first_line:
+        try:
+            base = first_line.rsplit(" (", 1)[0]
+            return base.strip()
+        except Exception:
+            return first_line
+    return first_line
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "Olá! Vou te lembrar das contas duas vezes por dia.\n"
+        "Comandos: /id, ou envie 'status', 'reset mes', 'paguei <nome>', 'adiar <nome> 2'."
+    )
+
+
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    await update.message.reply_text(f"Seu chat_id é: {chat_id}")
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message:
+        return
+    text = (update.message.text or "").strip()
+    chat_id = update.effective_chat.id if update.effective_chat else None
+
+    # Respostas numéricas 1/2/3
+    if text in {"1", "2", "3"}:
+        account_name: Optional[str] = None
+        # Se for resposta à própria mensagem, extrai do texto original
+        if update.message.reply_to_message and update.message.reply_to_message.text:
+            account_name = _parse_account_from_prompt_text(update.message.reply_to_message.text)
+        # Caso contrário, usa o último contexto do chat (melhor esforço)
+        if not account_name and chat_id is not None:
+            account_name = last_prompt_account_by_chat.get(chat_id)
+        if not account_name:
+            await update.message.reply_text(
+                "Não consegui identificar a conta. Responda usando 'paguei <nome>' ou 'adiar <nome> 2'."
+            )
+            return
+        reply = bl.apply_numeric_for_account(text, account_name)
+        await update.message.reply_text(reply)
+        return
+
+    # Comandos de texto livres (paguei/adiar/status/reset mes)
+    reply = bl.apply_command_text(text)
+    await update.message.reply_text(reply)
+
+
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.callback_query:
+        return
+    q = update.callback_query
+    data = q.data or ""
+    # Formato esperado: "act|<nome>"
+    act = None
+    name = None
+    if "|" in data:
+        act, name = data.split("|", 1)
+    else:
+        act = data
+    if not name:
+        await q.answer()
+        await q.message.reply_text("Não consegui identificar a conta na ação.")
+        return
+    if act == "yes":
+        resp = bl.apply_numeric_for_account("1", name)
+    elif act == "snooze":
+        resp = bl.apply_numeric_for_account("2", name)
+    elif act == "no":
+        resp = bl.apply_numeric_for_account("3", name)
+    else:
+        resp = "Ação inválida."
+    await q.answer()
+    await q.message.reply_text(resp)
+
+
+async def send_reminder_for_account(bot: Bot, chat_id: int, a: bl.Account) -> None:
+    text = _build_reminder_text(a)
+    await bot.send_message(chat_id=chat_id, text=text, reply_markup=_build_keyboard(a))
+
+
+async def send_due_reminders_now_async() -> None:
+    cfg = load_config()
+    token = cfg.get("token")
+    chat_id = cfg.get("chat_id")
+    if not token or not chat_id:
+        raise RuntimeError("Preencha 'token' e 'chat_id' em config.json")
+    bot = Bot(token=token)
+    accounts = bl.get_accounts_to_remind()
+    # Registrar último contexto de conta lembrada em memória (melhor esforço)
+    for a in accounts:
+        await send_reminder_for_account(bot, chat_id, a)
+        try:
+            last_prompt_account_by_chat[int(chat_id)] = a.nome
+        except Exception:
+            pass
+
+
+def send_due_reminders_now() -> None:
+    asyncio.run(send_due_reminders_now_async())
+
+
+def main() -> None:
+    cfg = load_config()
+    token = cfg.get("token")
+    if not token:
+        raise RuntimeError("Preencha 'token' em config.json")
+
+    app = ApplicationBuilder().token(token).build()
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("id", cmd_id))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+
+    # Inicia polling para receber mensagens e comandos
+    app.run_polling(close_loop=False)
+
+
+if __name__ == "__main__":
+    main()

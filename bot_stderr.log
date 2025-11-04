@@ -1,0 +1,10 @@
+C:\Users\Leandro\Documents\ASSISTENTE FINANCEIRO\bot.py:86: SyntaxWarning: invalid escape sequence '\/'
+  "Comandos: \/id ou digite 'agenda' para abrir o menu."
+Traceback (most recent call last):
+  File "C:\Users\Leandro\Documents\ASSISTENTE FINANCEIRO\bot.py", line 383, in <module>
+    main()
+    ~~~~^^
+  File "C:\Users\Leandro\Documents\ASSISTENTE FINANCEIRO\bot.py", line 363, in main
+    ADD_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, on_add_name)],
+                                                               ^^^^^^^^^^^
+NameError: name 'on_add_name' is not defined. Did you mean: 'on_del_name'?

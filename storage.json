@@ -1,0 +1,119 @@
+[
+  {
+    "nome": "Energia / Light",
+    "vencimento_dia": 13,
+    "status_mes": "pendente",
+    "adiar_ate": null,
+    "status_datahora": null,
+    "recorrente": true,
+    "ultimo_dia_util": false
+  },
+  {
+    "nome": "Aluguel do AP",
+    "vencimento_dia": 18,
+    "status_mes": "pendente",
+    "adiar_ate": null,
+    "status_datahora": null,
+    "recorrente": true,
+    "ultimo_dia_util": false
+  },
+  {
+    "nome": "Condomínio do Prédio",
+    "vencimento_dia": 10,
+    "status_mes": "pendente",
+    "adiar_ate": null,
+    "status_datahora": null,
+    "recorrente": true,
+    "ultimo_dia_util": false
+  },
+  {
+    "nome": "Cartão STD – Fatura",
+    "vencimento_dia": 18,
+    "status_mes": "pendente",
+    "adiar_ate": null,
+    "status_datahora": null,
+    "recorrente": true,
+    "ultimo_dia_util": false
+  },
+  {
+    "nome": "Cartão Mercado Livre – Fatura",
+    "vencimento_dia": 5,
+    "status_mes": "pendente",
+    "adiar_ate": "2025-11-04",
+    "status_datahora": null,
+    "recorrente": true,
+    "ultimo_dia_util": false
+  },
+  {
+    "nome": "Cartão Nubank – Fatura",
+    "vencimento_dia": 13,
+    "status_mes": "pendente",
+    "adiar_ate": null,
+    "status_datahora": null,
+    "recorrente": true,
+    "ultimo_dia_util": false
+  },
+  {
+    "nome": "Claro / Celular",
+    "vencimento_dia": 15,
+    "status_mes": "cancelado",
+    "adiar_ate": null,
+    "status_datahora": "2025-11-02T00:01:55",
+    "recorrente": true,
+    "ultimo_dia_util": false
+  },
+  {
+    "nome": "Seguro da Moto",
+    "vencimento_dia": 10,
+    "status_mes": "pago",
+    "adiar_ate": null,
+    "status_datahora": "2025-11-02T00:02:00",
+    "recorrente": true,
+    "ultimo_dia_util": false
+  },
+  {
+    "nome": "Plano de Saúde Amil",
+    "vencimento_dia": 17,
+    "status_mes": "cancelado",
+    "adiar_ate": null,
+    "status_datahora": "2025-11-02T00:54:39",
+    "recorrente": true,
+    "ultimo_dia_util": false
+  },
+  {
+    "nome": "Plano de Saúde Assim",
+    "vencimento_dia": 29,
+    "status_mes": "pago",
+    "adiar_ate": null,
+    "status_datahora": "2025-11-02T00:54:40",
+    "recorrente": true,
+    "ultimo_dia_util": false
+  },
+  {
+    "nome": "Teste",
+    "vencimento_dia": 31,
+    "status_mes": "pendente",
+    "adiar_ate": null,
+    "status_datahora": null,
+    "recorrente": true,
+    "ultimo_dia_util": false
+  },
+  {
+    "nome": "Teste",
+    "vencimento_dia": 30,
+    "status_mes": "pendente",
+    "adiar_ate": null,
+    "status_datahora": null,
+    "recorrente": true,
+    "ultimo_dia_util": false
+  },
+  {
+    "nome": "Teste",
+    "vencimento_dia": 30,
+    "status_mes": "pendente",
+    "adiar_ate": null,
+    "status_datahora": null,
+    "recorrente": true,
+    "ultimo_dia_util": false
+  }
+]
